@@ -1,0 +1,22 @@
+.venv/
+env/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.log
+
+# IDE
+.idea/
+.vscode/
+
+# Builds / outputs
+build/
+dist/
+*.exe
+
+# Misc
+.DS_Store
+Thumbs.db
+
