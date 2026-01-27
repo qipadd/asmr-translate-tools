@@ -102,12 +102,18 @@ def run_ffmpeg(
     bitrate: Optional[str] = None,
     cover_path: Optional[str] = None,
     progress_cb: Optional[Callable[[float], bool]] = None,
+    ffmpeg_threads: Optional[int] = None,
+    filter_threads: Optional[int] = None,
 ) -> Tuple[bool, str]:
     """执行 ffmpeg，返回成功标记与日志。"""
     if shutil.which("ffmpeg") is None:
         return False, "未找到 ffmpeg，请先安装并加入 PATH"
 
     cmd = ["ffmpeg", "-y"]
+    if ffmpeg_threads:
+        cmd += ["-threads", str(max(1, ffmpeg_threads))]
+    if filter_threads:
+        cmd += ["-filter_complex_threads", str(max(1, filter_threads))]
     for path in inputs:
         cmd += ["-i", path]
     if cover_path:
@@ -134,10 +140,10 @@ def run_ffmpeg(
         try:
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
             log = (res.stdout or b"").decode(errors="ignore") + (res.stderr or b"").decode(errors="ignore")
-            return True, log
+            return True, _trim_log(log)
         except subprocess.CalledProcessError as exc:
             log = (exc.stdout or b"").decode(errors="ignore") + (exc.stderr or b"").decode(errors="ignore")
-            return False, log
+            return False, _trim_log(log)
 
     total_ms = _max_duration_ms(inputs) or 0
     proc = subprocess.Popen(
@@ -172,8 +178,8 @@ def run_ffmpeg(
     proc.wait()
     log = (stdout or "") + (stderr or "")
     if proc.returncode != 0 or not progress_ok:
-        return False, log or "导出失败"
-    return True, log
+        return False, _trim_log(log) or "导出失败"
+    return True, _trim_log(log)
 
 
 def mix_to_temp(
@@ -196,7 +202,13 @@ def mix_to_temp(
     os.close(tmp_fd)
 
     inputs = [p for p in (main_path, sub_path) if p]
-    ok, log = run_ffmpeg(inputs, tmp_path, filter_chain, bitrate="192k", progress_cb=progress_cb)
+    ok, log = run_ffmpeg(
+        inputs,
+        tmp_path,
+        filter_chain,
+        bitrate="192k",
+        progress_cb=progress_cb,
+    )
     if not ok:
         try:
             os.remove(tmp_path)
@@ -217,6 +229,8 @@ def export_mix(
     fmt: str,
     cover_path: Optional[str] = None,
     progress_cb: Optional[Callable[[float], bool]] = None,
+    ffmpeg_threads: Optional[int] = None,
+    filter_threads: Optional[int] = None,
 ) -> Tuple[bool, str]:
     """导出混音文件，fmt: mp3/wav."""
     has_main = bool(main_path)
@@ -227,4 +241,21 @@ def export_mix(
     bitrate = "320k" if fmt.lower() == "mp3" else None
     filter_chain = build_filter(has_main, has_sub, main_volume, sub_volume, main_pan, sub_pan)
     inputs = [p for p in (main_path, sub_path) if p]
-    return run_ffmpeg(inputs, output_path, filter_chain, bitrate, cover_path, progress_cb)
+    return run_ffmpeg(
+        inputs,
+        output_path,
+        filter_chain,
+        bitrate,
+        cover_path,
+        progress_cb,
+        ffmpeg_threads=ffmpeg_threads,
+        filter_threads=filter_threads,
+    )
+
+
+def _trim_log(log: str, limit: int = 8000) -> str:
+    if not log:
+        return log
+    if len(log) <= limit:
+        return log
+    return log[-limit:]
