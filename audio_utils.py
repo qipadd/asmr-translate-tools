@@ -143,7 +143,7 @@ def run_ffmpeg(
     proc = subprocess.Popen(
         cmd,
         stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         text=True,
         bufsize=1,
     )
@@ -168,7 +168,7 @@ def run_ffmpeg(
             elif line.startswith("progress=end"):
                 progress_cb(1.0)
     stdout = proc.stdout.read() if proc.stdout else ""
-    stderr = proc.stderr.read() if proc.stderr else ""
+    stderr = ""
     proc.wait()
     log = (stdout or "") + (stderr or "")
     if proc.returncode != 0 or not progress_ok:

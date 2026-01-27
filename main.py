@@ -1,10 +1,14 @@
 import os
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, QUrl, Qt
+from PySide6.QtCore import QObject, QSettings, QThread, QUrl, Qt, Signal
 from PySide6.QtGui import QAction, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
@@ -23,7 +27,6 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
-    QProgressDialog,
     QPushButton,
     QSlider,
     QStatusBar,
@@ -37,6 +40,190 @@ from subtitle_converter import convert_subtitle
 
 
 PAN_MAP = {"左": "left", "中": "center", "右": "right"}
+
+
+class ExportWorker(QObject):
+    progress = Signal(str)
+    finished = Signal(bool, str, str)
+
+    def __init__(
+        self,
+        main_path: str | None,
+        sub_path: str | None,
+        main_volume: float,
+        sub_volume: float,
+        main_pan: str,
+        sub_pan: str,
+        output_path: str,
+        fmt: str,
+        cover_path: str | None,
+    ) -> None:
+        super().__init__()
+        self.main_path = main_path
+        self.sub_path = sub_path
+        self.main_volume = main_volume
+        self.sub_volume = sub_volume
+        self.main_pan = main_pan
+        self.sub_pan = sub_pan
+        self.output_path = output_path
+        self.fmt = fmt
+        self.cover_path = cover_path
+
+    def run(self) -> None:
+        self.progress.emit(f"开始导出: {Path(self.output_path).name}")
+
+        last_percent = -1
+        last_emit = 0.0
+
+        def update_progress(value: float) -> bool:
+            nonlocal last_percent, last_emit
+            percent = int(value * 100)
+            now = time.monotonic()
+            if percent == last_percent:
+                return True
+            if percent == 100 or percent - last_percent >= 5 or (now - last_emit) > 1.0:
+                self.progress.emit(f"{Path(self.output_path).name} {percent}%")
+                last_percent = percent
+                last_emit = now
+            return True
+
+        ok, log = export_mix(
+            self.main_path,
+            self.sub_path,
+            self.main_volume,
+            self.sub_volume,
+            self.main_pan,
+            self.sub_pan,
+            self.output_path,
+            self.fmt,
+            cover_path=self.cover_path,
+            progress_cb=update_progress,
+        )
+        if ok:
+            self.progress.emit(f"导出完成: {Path(self.output_path).name}")
+        else:
+            self.progress.emit(f"导出失败: {Path(self.output_path).name}")
+        self.finished.emit(ok, log, self.output_path)
+
+
+class PreviewWorker(QObject):
+    finished = Signal(bool, str, str)
+
+    def __init__(
+        self,
+        main_path: str | None,
+        sub_path: str | None,
+        main_volume: float,
+        sub_volume: float,
+        main_pan: str,
+        sub_pan: str,
+    ) -> None:
+        super().__init__()
+        self.main_path = main_path
+        self.sub_path = sub_path
+        self.main_volume = main_volume
+        self.sub_volume = sub_volume
+        self.main_pan = main_pan
+        self.sub_pan = sub_pan
+
+    def run(self) -> None:
+        ok, tmp_path, log = mix_to_temp(
+            self.main_path,
+            self.sub_path,
+            self.main_volume,
+            self.sub_volume,
+            self.main_pan,
+            self.sub_pan,
+        )
+        self.finished.emit(ok, tmp_path or "", log)
+
+
+class BatchWorker(QObject):
+    progress = Signal(str)
+    finished = Signal(int, int)
+
+    def __init__(
+        self,
+        pairs: list[tuple[str, str]],
+        output_dir: str,
+        name_suffix: str,
+        fmt: str,
+        main_volume: float,
+        sub_volume: float,
+        main_pan: str,
+        sub_pan: str,
+        cover_path: str | None,
+        parallel: int,
+    ) -> None:
+        super().__init__()
+        self.pairs = pairs
+        self.output_dir = output_dir
+        self.name_suffix = name_suffix
+        self.fmt = fmt
+        self.main_volume = main_volume
+        self.sub_volume = sub_volume
+        self.main_pan = main_pan
+        self.sub_pan = sub_pan
+        self.cover_path = cover_path
+        self.parallel = max(1, parallel)
+
+    def _run_one(self, idx: int, main_path: str, sub_path: str, total: int) -> bool:
+        base_name = Path(main_path).stem
+        output_path = os.path.join(self.output_dir, f"{base_name}_{self.name_suffix}.{self.fmt}")
+        last_percent = -1
+        last_emit = 0.0
+
+        def update_progress(value: float) -> bool:
+            nonlocal last_percent, last_emit
+            percent = int(value * 100)
+            now = time.monotonic()
+            if percent == last_percent:
+                return True
+            if percent == 100 or percent - last_percent >= 5 or (now - last_emit) > 1.0:
+                self.progress.emit(
+                    f"[{idx + 1}/{total}] {Path(output_path).name} {percent}%"
+                )
+                last_percent = percent
+                last_emit = now
+            return True
+
+        self.progress.emit(f"[{idx + 1}/{total}] 开始: {Path(output_path).name}")
+        ok, log = export_mix(
+            main_path,
+            sub_path,
+            self.main_volume,
+            self.sub_volume,
+            self.main_pan,
+            self.sub_pan,
+            output_path,
+            self.fmt,
+            cover_path=self.cover_path,
+            progress_cb=update_progress,
+        )
+        if ok:
+            self.progress.emit(f"[{idx + 1}/{total}] 完成: {Path(output_path).name}")
+        else:
+            self.progress.emit(f"[{idx + 1}/{total}] 失败: {Path(output_path).name} -> {log}")
+        return ok
+
+    def run(self) -> None:
+        total = len(self.pairs)
+        if total == 0:
+            self.finished.emit(0, 0)
+            return
+        success = 0
+        with ThreadPoolExecutor(max_workers=self.parallel) as executor:
+            futures = {
+                executor.submit(self._run_one, idx, main_path, sub_path, total): idx
+                for idx, (main_path, sub_path) in enumerate(self.pairs)
+            }
+            for future in as_completed(futures):
+                try:
+                    if future.result():
+                        success += 1
+                except Exception as exc:  # noqa: BLE001
+                    self.progress.emit(f"批量任务异常: {exc}")
+        self.finished.emit(success, total)
 
 
 class MainWindow(QMainWindow):
@@ -53,6 +240,11 @@ class MainWindow(QMainWindow):
         self.batch_sub_files: list[str] = []
         self.batch_subtitle_files: list[str] = []
         self.settings = QSettings("asmr-mix-tools", "asmr-mix-tools")
+        self.preview_thread: QThread | None = None
+        self.export_thread: QThread | None = None
+        self.batch_thread: QThread | None = None
+        self.console_log_path: str | None = None
+        self.console_proc: subprocess.Popen | None = None
 
         self.player = QMediaPlayer()
         self.audio_out = QAudioOutput()
@@ -165,11 +357,11 @@ class MainWindow(QMainWindow):
         layout.addWidget(QLabel("进度"))
         layout.addWidget(self.position_slider, 1)
         layout.addWidget(self.time_label)
-        btn_preview = QPushButton("试听混音")
+        self.preview_button = QPushButton("试听混音")
         btn_stop = QPushButton("停止")
-        btn_preview.clicked.connect(self.handle_preview)
+        self.preview_button.clicked.connect(self.handle_preview)
         btn_stop.clicked.connect(self.stop_preview)
-        layout.addWidget(btn_preview)
+        layout.addWidget(self.preview_button)
         layout.addWidget(btn_stop)
         layout.addStretch()
         return layout
@@ -189,8 +381,8 @@ class MainWindow(QMainWindow):
         btn_dir = QPushButton("选择目录")
         btn_dir.clicked.connect(self._select_output_dir)
 
-        btn_export = QPushButton("导出文件")
-        btn_export.clicked.connect(self.handle_export)
+        self.export_button = QPushButton("导出文件")
+        self.export_button.clicked.connect(self.handle_export)
 
         grid.addWidget(QLabel("文件名"), 0, 0)
         grid.addWidget(self.output_name, 0, 1)
@@ -199,7 +391,7 @@ class MainWindow(QMainWindow):
         grid.addWidget(QLabel("输出目录"), 1, 0)
         grid.addWidget(self.output_dir_label, 1, 1, 1, 2)
         grid.addWidget(btn_dir, 1, 3)
-        grid.addWidget(btn_export, 2, 0, 1, 4)
+        grid.addWidget(self.export_button, 2, 0, 1, 4)
         return box
 
     def _build_batch_panel(self) -> QGroupBox:
@@ -210,6 +402,13 @@ class MainWindow(QMainWindow):
 
         self.batch_mode_checkbox = QCheckBox("启用批量模式")
         self.batch_mode_checkbox.setChecked(False)
+
+        self.batch_parallel_combo = QComboBox()
+        max_parallel = max(1, min(os.cpu_count() or 2, 8))
+        for i in range(1, max_parallel + 1):
+            self.batch_parallel_combo.addItem(str(i))
+        default_parallel = min(2, max_parallel)
+        self.batch_parallel_combo.setCurrentText(str(default_parallel))
 
         btn_main = QPushButton("批量选择主音频")
         btn_main.clicked.connect(self._select_main_batch)
@@ -222,10 +421,12 @@ class MainWindow(QMainWindow):
         self.batch_sub_label.setStyleSheet("color: gray;")
 
         grid.addWidget(self.batch_mode_checkbox, 0, 0, 1, 2)
-        grid.addWidget(btn_main, 1, 0)
-        grid.addWidget(self.batch_main_label, 1, 1, 1, 3)
-        grid.addWidget(btn_sub, 2, 0)
-        grid.addWidget(self.batch_sub_label, 2, 1, 1, 3)
+        grid.addWidget(QLabel("并行任务"), 1, 0)
+        grid.addWidget(self.batch_parallel_combo, 1, 1)
+        grid.addWidget(btn_main, 2, 0)
+        grid.addWidget(self.batch_main_label, 2, 1, 1, 3)
+        grid.addWidget(btn_sub, 3, 0)
+        grid.addWidget(self.batch_sub_label, 3, 1, 1, 3)
         return box
 
     def _build_subtitle_panel(self) -> QGroupBox:
@@ -354,35 +555,29 @@ class MainWindow(QMainWindow):
         self.cover_preview.setPixmap(scaled)
 
     def handle_preview(self) -> None:
+        if self.preview_thread and self.preview_thread.isRunning():
+            self._toast("预览中", "预览生成中，请稍后")
+            return
         self.stop_preview()
-        progress = QProgressDialog("正在生成预览...", "取消", 0, 100, self)
-        progress.setWindowModality(Qt.WindowModal)
-        progress.setMinimumDuration(0)
-
-        def update_progress(value: float) -> bool:
-            progress.setValue(int(value * 100))
-            QApplication.processEvents()
-            return not progress.wasCanceled()
-
-        ok, tmp_path, log = mix_to_temp(
+        self.preview_button.setEnabled(False)
+        self.status.showMessage("正在生成预览...")
+        worker = PreviewWorker(
             self.main_audio_path,
             self.sub_audio_path,
             self.main_volume_slider.value() / 100,
             self.sub_volume_slider.value() / 100,
             PAN_MAP[self.main_pan_combo.currentText()],
             PAN_MAP[self.sub_pan_combo.currentText()],
-            progress_cb=update_progress,
         )
-        progress.close()
-        self._log(log)
-        if not ok or not tmp_path:
-            self._toast("预览失败", log)
-            return
-        self.preview_temp = tmp_path
-        self._reset_progress()
-        self.player.setSource(QUrl.fromLocalFile(tmp_path))
-        self.player.play()
-        self.status.showMessage("正在播放预览")
+        thread = QThread(self)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.finished.connect(self._on_preview_finished)
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(thread.deleteLater)
+        self.preview_thread = thread
+        thread.start()
 
     def stop_preview(self) -> None:
         if self.player.playbackState() != QMediaPlayer.StoppedState:
@@ -411,16 +606,15 @@ class MainWindow(QMainWindow):
         fmt = self.output_format.currentText()
         output_path = os.path.join(out_dir, f"{name}.{fmt}")
 
-        progress = QProgressDialog("正在导出...", "取消", 0, 100, self)
-        progress.setWindowModality(Qt.WindowModal)
-        progress.setMinimumDuration(0)
+        if self.export_thread and self.export_thread.isRunning():
+            self._toast("导出中", "已有导出任务在进行，请稍后")
+            return
 
-        def update_progress(value: float) -> bool:
-            progress.setValue(int(value * 100))
-            QApplication.processEvents()
-            return not progress.wasCanceled()
-
-        ok, log = export_mix(
+        self._ensure_console()
+        self._console_log("开始导出任务...")
+        self.export_button.setEnabled(False)
+        self.status.showMessage("正在导出...")
+        worker = ExportWorker(
             self.main_audio_path,
             self.sub_audio_path,
             self.main_volume_slider.value() / 100,
@@ -430,15 +624,17 @@ class MainWindow(QMainWindow):
             output_path,
             fmt,
             cover_path=self.cover_path if fmt == "mp3" else None,
-            progress_cb=update_progress,
         )
-        progress.close()
-        self._log(log)
-        if ok:
-            self._copy_cover_if_needed(out_dir, fmt)
-            self._toast("导出完成", f"已输出到: {output_path}")
-        else:
-            self._toast("导出失败", log)
+        thread = QThread(self)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progress.connect(self._log_and_console)
+        worker.finished.connect(lambda ok, log, path: self._on_export_finished(ok, log, path, out_dir, fmt))
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(thread.deleteLater)
+        self.export_thread = thread
+        thread.start()
 
     def handle_subtitle_convert(self) -> None:
         if self.batch_subtitle_files:
@@ -488,43 +684,38 @@ class MainWindow(QMainWindow):
         pairs = self._confirm_pairs()
         if not pairs:
             return
-        total = len(pairs)
-        progress = QProgressDialog("正在批量导出...", "取消", 0, 100, self)
-        progress.setWindowModality(Qt.WindowModal)
-        progress.setMinimumDuration(0)
-        success = 0
-        for idx, (main_path, sub_path) in enumerate(pairs):
-            if progress.wasCanceled():
-                break
-            base_name = Path(main_path).stem
-            name_suffix = self.output_name.text().strip() or "mix"
-            output_path = os.path.join(out_dir, f"{base_name}_{name_suffix}.{fmt}")
+        if self.batch_thread and self.batch_thread.isRunning():
+            self._toast("批量导出中", "已有批量任务在进行，请稍后")
+            return
 
-            def update_progress(value: float) -> bool:
-                overall = (idx + value) / total
-                progress.setValue(int(overall * 100))
-                QApplication.processEvents()
-                return not progress.wasCanceled()
-
-            ok, log = export_mix(
-                main_path,
-                sub_path,
-                self.main_volume_slider.value() / 100,
-                self.sub_volume_slider.value() / 100,
-                PAN_MAP[self.main_pan_combo.currentText()],
-                PAN_MAP[self.sub_pan_combo.currentText()],
-                output_path,
-                fmt,
-                cover_path=self.cover_path if fmt == "mp3" else None,
-                progress_cb=update_progress,
-            )
-            self._log(log)
-            if ok:
-                success += 1
-        progress.setValue(100)
-        progress.close()
-        self._copy_cover_if_needed(out_dir, fmt)
-        self._toast("批量导出完成", f"成功 {success}/{total} 个")
+        name_suffix = self.output_name.text().strip() or "mix"
+        parallel = int(self.batch_parallel_combo.currentText())
+        self._ensure_console()
+        self._console_log("批量导出开始...")
+        self.export_button.setEnabled(False)
+        self.status.showMessage("正在批量导出...")
+        worker = BatchWorker(
+            pairs,
+            out_dir,
+            name_suffix,
+            fmt,
+            self.main_volume_slider.value() / 100,
+            self.sub_volume_slider.value() / 100,
+            PAN_MAP[self.main_pan_combo.currentText()],
+            PAN_MAP[self.sub_pan_combo.currentText()],
+            self.cover_path if fmt == "mp3" else None,
+            parallel,
+        )
+        thread = QThread(self)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.progress.connect(self._log_and_console)
+        worker.finished.connect(lambda success, total: self._on_batch_finished(success, total, out_dir, fmt))
+        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(thread.quit)
+        thread.finished.connect(thread.deleteLater)
+        self.batch_thread = thread
+        thread.start()
 
     def _toast(self, title: str, text: str) -> None:
         QMessageBox.information(self, title, text)
@@ -534,6 +725,76 @@ class MainWindow(QMainWindow):
         if not text:
             return
         self.log_view.appendPlainText(text.strip())
+
+    def _log_and_console(self, text: str) -> None:
+        self._log(text)
+        self._console_log(text)
+
+    def _console_log(self, text: str) -> None:
+        if not text:
+            return
+        if self.console_log_path:
+            try:
+                with open(self.console_log_path, "a", encoding="utf-8") as handle:
+                    handle.write(text + "\n")
+            except OSError:
+                pass
+        try:
+            print(text, flush=True)
+        except OSError:
+            pass
+
+    def _ensure_console(self) -> None:
+        if sys.platform.startswith("win"):
+            if self.console_proc and self.console_proc.poll() is None:
+                return
+            try:
+                log_dir = Path(tempfile.gettempdir())
+                log_dir.mkdir(parents=True, exist_ok=True)
+                log_path = log_dir / f"asmr_mix_progress_{int(time.time())}.log"
+                log_path.write_text("ASMR 混音任务进度日志\n", encoding="utf-8")
+                self.console_log_path = str(log_path)
+                command = [
+                    "powershell",
+                    "-NoProfile",
+                    "-Command",
+                    f"Get-Content -Path '{self.console_log_path}' -Wait",
+                ]
+                self.console_proc = subprocess.Popen(
+                    command,
+                    creationflags=subprocess.CREATE_NEW_CONSOLE,
+                )
+            except Exception:
+                self.console_log_path = None
+                self.console_proc = None
+                return
+
+    def _on_export_finished(self, ok: bool, log: str, output_path: str, out_dir: str, fmt: str) -> None:
+        self.export_button.setEnabled(True)
+        self._log(log)
+        if ok:
+            self._copy_cover_if_needed(out_dir, fmt)
+            self._toast("导出完成", f"已输出到: {output_path}")
+        else:
+            self._toast("导出失败", log)
+
+    def _on_batch_finished(self, success: int, total: int, out_dir: str, fmt: str) -> None:
+        self.export_button.setEnabled(True)
+        self._copy_cover_if_needed(out_dir, fmt)
+        self._console_log(f"批量导出完成：成功 {success}/{total}")
+        self._toast("批量导出完成", f"成功 {success}/{total} 个")
+
+    def _on_preview_finished(self, ok: bool, tmp_path: str, log: str) -> None:
+        self.preview_button.setEnabled(True)
+        self._log(log)
+        if not ok or not tmp_path:
+            self._toast("预览失败", log)
+            return
+        self.preview_temp = tmp_path
+        self._reset_progress()
+        self.player.setSource(QUrl.fromLocalFile(tmp_path))
+        self.player.play()
+        self.status.showMessage("正在播放预览")
 
     def _format_time(self, ms: int) -> str:
         if ms <= 0:
