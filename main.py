@@ -1,7 +1,9 @@
 import os
 import re
 import shutil
+import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -40,6 +42,29 @@ from subtitle_converter import convert_subtitle
 PAN_MAP = {"左": "left", "中": "center", "右": "right"}
 
 
+def _resolve_ffmpeg_threads(parallel: int | None = None) -> int:
+    env_value = os.getenv("ASMR_FFMPEG_THREADS")
+    if env_value:
+        try:
+            return max(1, int(env_value))
+        except ValueError:
+            pass
+    cpu_count = os.cpu_count() or 2
+    if parallel:
+        return max(1, cpu_count // max(1, parallel))
+    return max(1, cpu_count)
+
+
+def _resolve_filter_threads(parallel: int | None = None) -> int:
+    env_value = os.getenv("ASMR_FFMPEG_FILTER_THREADS")
+    if env_value:
+        try:
+            return max(1, int(env_value))
+        except ValueError:
+            pass
+    return _resolve_ffmpeg_threads(parallel)
+
+
 class ExportWorker(QObject):
     progress = Signal(str)
     finished = Signal(bool, str, str)
@@ -66,6 +91,8 @@ class ExportWorker(QObject):
         self.output_path = output_path
         self.fmt = fmt
         self.cover_path = cover_path
+        self.ffmpeg_threads = _resolve_ffmpeg_threads()
+        self.filter_threads = _resolve_filter_threads()
 
     def run(self) -> None:
         self.progress.emit(f"开始导出: {Path(self.output_path).name}")
@@ -96,6 +123,8 @@ class ExportWorker(QObject):
             self.fmt,
             cover_path=self.cover_path,
             progress_cb=update_progress,
+            ffmpeg_threads=self.ffmpeg_threads,
+            filter_threads=self.filter_threads,
         )
         if ok:
             self.progress.emit(f"导出完成: {Path(self.output_path).name}")
@@ -164,6 +193,8 @@ class BatchWorker(QObject):
         self.sub_pan = sub_pan
         self.cover_path = cover_path
         self.parallel = max(1, parallel)
+        self.ffmpeg_threads = _resolve_ffmpeg_threads(self.parallel)
+        self.filter_threads = _resolve_filter_threads(self.parallel)
 
     def _run_one(self, idx: int, main_path: str, sub_path: str, total: int) -> bool:
         base_name = Path(main_path).stem
@@ -197,6 +228,8 @@ class BatchWorker(QObject):
             self.fmt,
             cover_path=self.cover_path,
             progress_cb=update_progress,
+            ffmpeg_threads=self.ffmpeg_threads,
+            filter_threads=self.filter_threads,
         )
         if ok:
             self.progress.emit(f"[{idx + 1}/{total}] 完成: {Path(output_path).name}")
@@ -210,17 +243,33 @@ class BatchWorker(QObject):
             self.finished.emit(0, 0)
             return
         success = 0
+        self.progress.emit(
+            f"批量并行: {self.parallel} | ffmpeg 线程: {self.ffmpeg_threads} | 滤镜线程: {self.filter_threads}"
+        )
         with ThreadPoolExecutor(max_workers=self.parallel) as executor:
-            futures = {
-                executor.submit(self._run_one, idx, main_path, sub_path, total): idx
-                for idx, (main_path, sub_path) in enumerate(self.pairs)
-            }
-            for future in as_completed(futures):
+            in_flight: dict = {}
+            iterator = iter(enumerate(self.pairs))
+
+            def submit_next() -> None:
                 try:
-                    if future.result():
-                        success += 1
-                except Exception as exc:  # noqa: BLE001
-                    self.progress.emit(f"批量任务异常: {exc}")
+                    idx, (main_path, sub_path) = next(iterator)
+                except StopIteration:
+                    return
+                future = executor.submit(self._run_one, idx, main_path, sub_path, total)
+                in_flight[future] = idx
+
+            for _ in range(min(self.parallel, total)):
+                submit_next()
+
+            while in_flight:
+                for future in as_completed(list(in_flight)):
+                    in_flight.pop(future, None)
+                    try:
+                        if future.result():
+                            success += 1
+                    except Exception as exc:  # noqa: BLE001
+                        self.progress.emit(f"批量任务异常: {exc}")
+                    submit_next()
         self.finished.emit(success, total)
 
 
@@ -241,6 +290,8 @@ class MainWindow(QMainWindow):
         self.preview_thread: QThread | None = None
         self.export_thread: QThread | None = None
         self.batch_thread: QThread | None = None
+        self.console_log_path: str | None = None
+        self.console_process: subprocess.Popen | None = None
 
         self.player = QMediaPlayer()
         self.audio_out = QAudioOutput()
@@ -723,12 +774,17 @@ class MainWindow(QMainWindow):
         self.log_view.appendPlainText(text.strip())
 
     def _log_and_console(self, text: str) -> None:
-        self._log(text)
         self._console_log(text)
 
     def _console_log(self, text: str) -> None:
         if not text:
             return
+        if self.console_log_path:
+            try:
+                with open(self.console_log_path, "a", encoding="utf-8") as handle:
+                    handle.write(text.strip() + "\n")
+            except OSError:
+                pass
         try:
             print(text, flush=True)
         except OSError:
@@ -740,6 +796,31 @@ class MainWindow(QMainWindow):
                 import ctypes
 
                 if ctypes.windll.kernel32.GetConsoleWindow() == 0:
+                    if not self.console_log_path:
+                        log_dir = Path(tempfile.gettempdir()) / "asmr_mix_tools"
+                        log_dir.mkdir(parents=True, exist_ok=True)
+                        self.console_log_path = str(log_dir / "batch_progress.log")
+                        try:
+                            with open(self.console_log_path, "w", encoding="utf-8") as handle:
+                                handle.write("ASMR 批量/导出日志\n")
+                        except OSError:
+                            self.console_log_path = None
+                    if self.console_log_path and not self.console_process:
+                        try:
+                            cmd = [
+                                "powershell",
+                                "-NoExit",
+                                "-Command",
+                                f"$host.UI.RawUI.WindowTitle='ASMR 处理进度';"
+                                f"Get-Content -Path '{self.console_log_path}' -Wait",
+                            ]
+                            self.console_process = subprocess.Popen(
+                                cmd,
+                                creationflags=subprocess.CREATE_NEW_CONSOLE,
+                            )
+                            return
+                        except OSError:
+                            self.console_process = None
                     ctypes.windll.kernel32.AllocConsole()
                     sys.stdout = open("CONOUT$", "w", encoding="utf-8", buffering=1)
                     sys.stderr = open("CONOUT$", "w", encoding="utf-8", buffering=1)
